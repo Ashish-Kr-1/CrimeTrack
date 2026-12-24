@@ -1,9 +1,42 @@
-version: '3.8'
-
 services:
   crimetrack:
     build: .
     container_name: crimetrack_app
+    depends_on:
+      - crimetrack_backend
     ports:
       - "8082:80"
-    restart: always
+    restart: unless-stopped
+
+  crimetrack_backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: crimetrack_backend
+    depends_on:
+      - signal_api
+    env_file:
+      - .env
+    environment:
+      # Override so FastAPI reaches Signal over the private Docker network
+      - SIGNAL_API_URL=http://signal_api:8080
+    expose:
+      - "8001"
+    restart: unless-stopped
+
+  signal_api:
+    image: bbernhard/signal-cli-rest-api:latest
+    container_name: crimetrack_signal_api
+    environment:
+      - MODE=normal
+    # Bound to localhost ONLY so Signal is never exposed publicly on the internet.
+    # Link once via SSH tunnel: ssh -L 8080:127.0.0.1:8080 user@your-vps
+    # Then open: http://localhost:8080/v1/qrcodelink?device_name=CrimeTrack
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - signal_cli_data:/home/.local/share/signal-cli
+    restart: unless-stopped
+
+volumes:
+  signal_cli_data:

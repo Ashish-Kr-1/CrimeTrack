@@ -68,8 +68,142 @@ export default function OSINTAutomation() {
   
   // Automation settings
   const [autoMisp, setAutoMisp] = useState(true);
+  const [mispUrl, setMispUrl] = useState(() => localStorage.getItem("fcsa_misp_url") || "");
+  const [mispApiKey, setMispApiKey] = useState(() => localStorage.getItem("fcsa_misp_api_key") || "");
+  const [mispTest, setMispTest] = useState({ state: "idle", message: "" });
   const [autoSplunk, setAutoSplunk] = useState(false);
+
+  useEffect(() => {
+    if (mispUrl.trim()) localStorage.setItem("fcsa_misp_url", mispUrl.trim());
+    else localStorage.removeItem("fcsa_misp_url");
+  }, [mispUrl]);
+
+  useEffect(() => {
+    if (mispApiKey.trim()) localStorage.setItem("fcsa_misp_api_key", mispApiKey.trim());
+    else localStorage.removeItem("fcsa_misp_api_key");
+  }, [mispApiKey]);
+
+  const handleTestMisp = async () => {
+    setMispTest({ state: "testing", message: "" });
+    try {
+      const res = await fetch(`${API_BASE}/api/misp/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: mispUrl.trim(), api_key: mispApiKey.trim() })
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "online") {
+        setMispTest({ state: "ok", message: data.message });
+        setMispStatus({ status: "online", version: data.version, url: mispUrl.trim() });
+      } else {
+        setMispTest({ state: "error", message: data.message || "MISP connection failed." });
+      }
+    } catch (err) {
+      setMispTest({ state: "error", message: `Backend unreachable (${API_BASE}).` });
+    }
+  };
+  const [splunkHost, setSplunkHost] = useState(() => localStorage.getItem("fcsa_splunk_host") || "");
+  const [splunkToken, setSplunkToken] = useState(() => localStorage.getItem("fcsa_splunk_token") || "");
+  const [splunkTest, setSplunkTest] = useState({ state: "idle", message: "" });
   const [notifyWebhooks, setNotifyWebhooks] = useState(true);
+
+  useEffect(() => {
+    if (splunkHost.trim()) localStorage.setItem("fcsa_splunk_host", splunkHost.trim());
+    else localStorage.removeItem("fcsa_splunk_host");
+  }, [splunkHost]);
+
+  useEffect(() => {
+    if (splunkToken.trim()) localStorage.setItem("fcsa_splunk_token", splunkToken.trim());
+    else localStorage.removeItem("fcsa_splunk_token");
+  }, [splunkToken]);
+
+  const handleTestSplunk = async () => {
+    setSplunkTest({ state: "testing", message: "" });
+    try {
+      const res = await fetch(`${API_BASE}/api/splunk/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: splunkHost.trim(), token: splunkToken.trim() })
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "success") {
+        setSplunkTest({ state: "ok", message: data.message });
+      } else {
+        setSplunkTest({ state: "error", message: data.message || "Splunk test failed." });
+      }
+    } catch (err) {
+      setSplunkTest({ state: "error", message: `Backend unreachable (${API_BASE}).` });
+    }
+  };
+
+  const handleClientSplunkStream = async (resultData) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/splunk/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host: splunkHost.trim(),
+          token: splunkToken.trim(),
+          records: [{
+            time: Math.floor(Date.now() / 1000),
+            src: "FCSA-OSINT",
+            dst: resultData.phone,
+            proto: "OSINT",
+            port: 0,
+            svc: resultData.carrier,
+            threat: resultData.fraudScore >= 70 ? "CRITICAL" : resultData.fraudScore >= 40 ? "SUSPICIOUS" : "NOMINAL",
+            desc: `Region: ${resultData.circle}, Score: ${resultData.fraudScore}%, WhatsApp: ${resultData.social?.whatsapp?.linked}, Signal: ${resultData.social?.signal?.linked}, MISP: ${resultData.mispFlagged}`
+          }]
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "success") {
+        setScanState(prev => ({
+          ...prev,
+          logs: [...prev.logs, "[AUTOMATION] [✔] Streamed telemetry event to Splunk HEC successfully."]
+        }));
+      } else {
+        setScanState(prev => ({
+          ...prev,
+          logs: [...prev.logs, `[AUTOMATION] [𐄂] Splunk HEC failed: ${data.message || "Unknown error"}`]
+        }));
+      }
+    } catch (err) {
+      setScanState(prev => ({
+        ...prev,
+        logs: [...prev.logs, "[AUTOMATION] [𐄂] Splunk HEC connection error."]
+      }));
+    }
+  };
+  const [slackWebhook, setSlackWebhook] = useState(() => localStorage.getItem("fcsa_slack_webhook") || "");
+  const [slackTest, setSlackTest] = useState({ state: "idle", message: "" });
+
+  useEffect(() => {
+    if (slackWebhook.trim()) {
+      localStorage.setItem("fcsa_slack_webhook", slackWebhook.trim());
+    } else {
+      localStorage.removeItem("fcsa_slack_webhook");
+    }
+  }, [slackWebhook]);
+
+  const handleTestSlack = async () => {
+    setSlackTest({ state: "testing", message: "" });
+    try {
+      const res = await fetch(`${API_BASE}/api/slack/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ webhook_url: slackWebhook.trim() })
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "success") {
+        setSlackTest({ state: "ok", message: data.message });
+      } else {
+        setSlackTest({ state: "error", message: data.message || "Slack test failed." });
+      }
+    } catch (err) {
+      setSlackTest({ state: "error", message: `Backend unreachable (${API_BASE}).` });
+    }
+  };
 
   // Check MISP status on mount
   const checkMispStatus = useCallback(async () => {
@@ -147,7 +281,12 @@ export default function OSINTAutomation() {
       const res = await fetch(`${API_BASE}/api/misp/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: scanState.data.phone, stix: stixPayload })
+        body: JSON.stringify({
+          phone: scanState.data.phone,
+          stix: stixPayload,
+          url: mispUrl.trim() || undefined,
+          api_key: mispApiKey.trim() || undefined
+        })
       });
       const data = await res.json();
       if (data.status === "success") {
@@ -177,7 +316,12 @@ export default function OSINTAutomation() {
     setMispError("");
 
     try {
-      const eventSource = new EventSource(`${API_BASE}/api/osint/scan-stream?target=${encodeURIComponent(cleanPhone)}&auto_splunk=${autoSplunk}&auto_slack=${notifyWebhooks}`);
+      const hasCustomSplunk = autoSplunk && (splunkHost.trim() || splunkToken.trim());
+      const slackParam = notifyWebhooks && slackWebhook.trim()
+        ? `&slack_webhook=${encodeURIComponent(slackWebhook.trim())}`
+        : "";
+      const splunkParam = hasCustomSplunk ? "&client_splunk=true" : "";
+      const eventSource = new EventSource(`${API_BASE}/api/osint/scan-stream?target=${encodeURIComponent(cleanPhone)}&auto_splunk=${autoSplunk}&auto_slack=${notifyWebhooks}${slackParam}${splunkParam}`);
 
       eventSource.onmessage = (event) => {
         const line = event.data;
@@ -187,11 +331,16 @@ export default function OSINTAutomation() {
             setScanState(prev => {
               const updatedLogs = [...prev.logs, `[${new Date().toLocaleTimeString()}] [+] Scan completed. Parsing structured indicators...`];
               
-              // Trigger Auto-export to MISP if enabled
-              if (autoMisp) {
+              // Trigger Auto-export to MISP if enabled and threshold met
+              if (autoMisp && resultData.fraudScore >= 50) {
                 setTimeout(() => {
                   handleAutoMispExport(resultData);
                 }, 800);
+              }
+              if (hasCustomSplunk) {
+                setTimeout(() => {
+                  handleClientSplunkStream(resultData);
+                }, 300);
               }
 
               return {
@@ -241,7 +390,12 @@ export default function OSINTAutomation() {
       const res = await fetch(`${API_BASE}/api/misp/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: resultData.phone, stix: payload })
+        body: JSON.stringify({
+          phone: resultData.phone,
+          stix: payload,
+          url: mispUrl.trim() || undefined,
+          api_key: mispApiKey.trim() || undefined
+        })
       });
       const data = await res.json();
       if (data.status === "success") {
@@ -330,20 +484,20 @@ export default function OSINTAutomation() {
             <div style={{ position: "relative", width: 8, height: 8 }}>
               <span style={{
                 position: "absolute", inset: 0, borderRadius: "50%",
-                backgroundColor: mispStatus.status === "online" ? "#00b894" : mispStatus.status === "checking" ? "#fdcb6e" : "#fdcb6e",
+                backgroundColor: mispStatus.status === "online" ? "#00b894" : mispStatus.status === "checking" ? "#fdcb6e" : "#d63031",
                 opacity: 0.5, animation: "pulse-glow 2s infinite"
               }} />
               <span style={{
                 position: "absolute", inset: 1, borderRadius: "50%",
-                backgroundColor: mispStatus.status === "online" ? "#00b894" : mispStatus.status === "checking" ? "#fdcb6e" : "#fdcb6e"
+                backgroundColor: mispStatus.status === "online" ? "#00b894" : mispStatus.status === "checking" ? "#fdcb6e" : "#d63031"
               }} />
             </div>
             <div style={{ display: "flex", flexDirection: "column" }}>
               <span style={{ fontSize: 10, fontWeight: 700, color: "#fff", lineHeight: 1.1 }}>
-                {mispStatus.status === "online" ? "MISP Threat Connected" : mispStatus.status === "checking" ? "Verifying MISP Link..." : "MISP Sandbox Link"}
+                {mispStatus.status === "online" ? "MISP Threat Connected" : mispStatus.status === "checking" ? "Verifying MISP Link..." : mispStatus.status === "configured_error" ? "MISP Not Configured" : "MISP Offline"}
               </span>
               <span style={{ fontSize: 8.5, color: "rgba(255,255,255,0.4)", fontWeight: 600, textTransform: "uppercase", marginTop: 2 }}>
-                {mispStatus.status === "online" ? `Version ${mispStatus.version || "2.4"}` : "LOCAL EMULATOR ACTIVE"}
+                {mispStatus.status === "online" ? `Version ${mispStatus.version || "2.4"}` : (mispStatus.message || "CONNECTION REQUIRED")}
               </span>
             </div>
             <button onClick={checkMispStatus} style={{ background: "none", border: "none", color: "rgba(255,255,255,0.4)", cursor: "pointer", display: "flex", padding: 2 }}>
@@ -521,14 +675,18 @@ export default function OSINTAutomation() {
                           <Globe size={14} color={info.linked ? activeColor.text : "rgba(255,255,255,0.2)"} style={{ marginTop: 2 }} />
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                              <span style={{ fontSize: 11, fontWeight: 700, textTransform: "capitalize", color: info.linked ? activeColor.text : "rgba(255,255,255,0.3)" }}>
+                              <span style={{ fontSize: 11, fontWeight: 700, textTransform: "capitalize", color: info.linked ? activeColor.text : "rgba(255,255,255,0.4)" }}>
                                 {platform}
                               </span>
-                              {info.linked && (
+                              {info.linked ? (
                                 <span style={{ fontSize: 8, fontWeight: 800, color: activeColor.text, textTransform: "uppercase" }}>
                                   Matched
                                 </span>
-                              )}
+                              ) : info.status && info.status !== "ok" ? (
+                                <span style={{ fontSize: 8, fontWeight: 800, color: "#ff7b72", textTransform: "uppercase" }}>
+                                  {info.status === "unconfigured" ? "Unconfigured" : "Error"}
+                                </span>
+                              ) : null}
                             </div>
                             <p style={{ margin: "4px 0 0", fontSize: 10, color: info.linked ? "#fff" : "rgba(255,255,255,0.3)", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
                               {info.detail}
@@ -681,45 +839,199 @@ export default function OSINTAutomation() {
             <div style={{ display: "flex", flexDirection: "column", gap: 12, borderTop: "1px solid rgba(255,255,255,0.06)", paddingTop: 14 }}>
               
               {/* Rule 1: Auto MISP */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
-                  <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Auto-Export Critical Threats</span>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Synchronize IOCs to MISP automatically if Fraud Score &gt;= 50%</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Auto-Export Critical Threats</span>
+                    <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Users can connect their own MISP server (Fraud Score &gt;= 50%)</span>
+                  </div>
+                  <button
+                    onClick={() => setAutoMisp(!autoMisp)}
+                    style={{ background: "none", border: "none", cursor: "pointer", color: autoMisp ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
+                  >
+                    {autoMisp ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
+                  </button>
                 </div>
-                <button
-                  onClick={() => setAutoMisp(!autoMisp)}
-                  style={{ background: "none", border: "none", cursor: "pointer", color: autoMisp ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
-                >
-                  {autoMisp ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
-                </button>
+                {autoMisp && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <input
+                      type="url"
+                      value={mispUrl}
+                      onChange={(e) => {
+                        setMispUrl(e.target.value);
+                        if (mispTest.state !== "idle") setMispTest({ state: "idle", message: "" });
+                      }}
+                      placeholder="https://misp.yourorg.org"
+                      style={{
+                        width: "100%", padding: "8px 10px", borderRadius: 6,
+                        background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.08)",
+                        color: "#fff", fontSize: 11, fontFamily: "var(--font-mono)", outline: "none"
+                      }}
+                    />
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        type="password"
+                        value={mispApiKey}
+                        onChange={(e) => {
+                          setMispApiKey(e.target.value);
+                          if (mispTest.state !== "idle") setMispTest({ state: "idle", message: "" });
+                        }}
+                        placeholder="MISP Auth Key"
+                        style={{
+                          flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 6,
+                          background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.08)",
+                          color: "#fff", fontSize: 11, fontFamily: "var(--font-mono)", outline: "none"
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestMisp}
+                        disabled={mispTest.state === "testing"}
+                        style={{
+                          padding: "0 12px", borderRadius: 6,
+                          border: "1px solid rgba(0,229,255,0.3)", background: "rgba(0,229,255,0.06)",
+                          color: "#00e5ff", fontSize: 11, fontWeight: 700, cursor: "pointer"
+                        }}
+                      >
+                        {mispTest.state === "testing" ? "Testing..." : "Test"}
+                      </button>
+                    </div>
+                    {mispTest.message && (
+                      <span style={{ fontSize: 10, fontWeight: 600, color: mispTest.state === "ok" ? "#00b894" : "#ff7b72" }}>
+                        {mispTest.message}
+                      </span>
+                    )}
+                    <span style={{ fontSize: 9.5, color: "rgba(255,255,255,0.35)" }}>
+                      Saved locally in this browser. Leave blank to use the server&apos;s default MISP (if configured in .env).
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Rule 2: Auto Splunk */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
-                  <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Stream Event to Splunk SIEM</span>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Stream resolved indicators to active Splunk endpoint</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Stream Event to Splunk SIEM</span>
+                    <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Users can connect their own Splunk HEC endpoint</span>
+                  </div>
+                  <button
+                    onClick={() => setAutoSplunk(!autoSplunk)}
+                    style={{ background: "none", border: "none", cursor: "pointer", color: autoSplunk ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
+                  >
+                    {autoSplunk ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
+                  </button>
                 </div>
-                <button
-                  onClick={() => setAutoSplunk(!autoSplunk)}
-                  style={{ background: "none", border: "none", cursor: "pointer", color: autoSplunk ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
-                >
-                  {autoSplunk ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
-                </button>
+                {autoSplunk && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <input
+                      type="url"
+                      value={splunkHost}
+                      onChange={(e) => {
+                        setSplunkHost(e.target.value);
+                        if (splunkTest.state !== "idle") setSplunkTest({ state: "idle", message: "" });
+                      }}
+                      placeholder="https://http-inputs-yourorg.splunkcloud.com:443"
+                      style={{
+                        width: "100%", padding: "8px 10px", borderRadius: 6,
+                        background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.08)",
+                        color: "#fff", fontSize: 11, fontFamily: "var(--font-mono)", outline: "none"
+                      }}
+                    />
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        type="password"
+                        value={splunkToken}
+                        onChange={(e) => {
+                          setSplunkToken(e.target.value);
+                          if (splunkTest.state !== "idle") setSplunkTest({ state: "idle", message: "" });
+                        }}
+                        placeholder="Splunk HEC Token"
+                        style={{
+                          flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 6,
+                          background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.08)",
+                          color: "#fff", fontSize: 11, fontFamily: "var(--font-mono)", outline: "none"
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestSplunk}
+                        disabled={splunkTest.state === "testing"}
+                        style={{
+                          padding: "0 12px", borderRadius: 6,
+                          border: "1px solid rgba(0,229,255,0.3)", background: "rgba(0,229,255,0.06)",
+                          color: "#00e5ff", fontSize: 11, fontWeight: 700, cursor: "pointer"
+                        }}
+                      >
+                        {splunkTest.state === "testing" ? "Testing..." : "Test"}
+                      </button>
+                    </div>
+                    {splunkTest.message && (
+                      <span style={{ fontSize: 10, fontWeight: 600, color: splunkTest.state === "ok" ? "#00b894" : "#ff7b72" }}>
+                        {splunkTest.message}
+                      </span>
+                    )}
+                    <span style={{ fontSize: 9.5, color: "rgba(255,255,255,0.35)" }}>
+                      Saved locally in this browser. Leave blank to use the server&apos;s default Splunk HEC (if configured in .env).
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Rule 3: Notifications */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
-                  <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Slack Alert Trigger</span>
-                  <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Trigger instant webhook payload to forensics channel</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <span style={{ fontSize: 12, color: "#fff", fontWeight: 700, display: "block" }}>Slack Alert Trigger</span>
+                    <span style={{ fontSize: 10, color: "rgba(255,255,255,0.4)" }}>Users can connect their own Slack workspace webhook</span>
+                  </div>
+                  <button
+                    onClick={() => setNotifyWebhooks(!notifyWebhooks)}
+                    style={{ background: "none", border: "none", cursor: "pointer", color: notifyWebhooks ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
+                  >
+                    {notifyWebhooks ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
+                  </button>
                 </div>
-                <button
-                  onClick={() => setNotifyWebhooks(!notifyWebhooks)}
-                  style={{ background: "none", border: "none", cursor: "pointer", color: notifyWebhooks ? "#00e5ff" : "rgba(255,255,255,0.2)" }}
-                >
-                  {notifyWebhooks ? <ToggleRight size={30} /> : <ToggleLeft size={30} />}
-                </button>
+                {notifyWebhooks && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        type="url"
+                        value={slackWebhook}
+                        onChange={(e) => {
+                          setSlackWebhook(e.target.value);
+                          if (slackTest.state !== "idle") setSlackTest({ state: "idle", message: "" });
+                        }}
+                        placeholder="https://hooks.slack.com/services/..."
+                        style={{
+                          flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 6,
+                          background: "rgba(0,0,0,0.25)", border: "1px solid rgba(255,255,255,0.08)",
+                          color: "#fff", fontSize: 11, fontFamily: "var(--font-mono)", outline: "none"
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestSlack}
+                        disabled={slackTest.state === "testing"}
+                        style={{
+                          padding: "0 12px", borderRadius: 6,
+                          border: "1px solid rgba(0,229,255,0.3)", background: "rgba(0,229,255,0.06)",
+                          color: "#00e5ff", fontSize: 11, fontWeight: 700, cursor: "pointer"
+                        }}
+                      >
+                        {slackTest.state === "testing" ? "Testing..." : "Test"}
+                      </button>
+                    </div>
+                    {slackTest.message && (
+                      <span style={{ fontSize: 10, fontWeight: 600, color: slackTest.state === "ok" ? "#00b894" : "#ff7b72" }}>
+                        {slackTest.message}
+                      </span>
+                    )}
+                    <span style={{ fontSize: 9.5, color: "rgba(255,255,255,0.35)" }}>
+                      Saved locally in this browser. Leave blank to use the server&apos;s default Slack webhook (if configured in .env).
+                    </span>
+                  </div>
+                )}
               </div>
 
             </div>

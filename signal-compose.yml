@@ -1,0 +1,33 @@
+services:
+  signal_api:
+    image: bbernhard/signal-cli-rest-api:latest
+    container_name: crimetrack_signal_api
+    restart: unless-stopped
+    environment:
+      - MODE=normal
+    # Bound to localhost ONLY so Signal is never exposed directly to the public internet.
+    # Link your device safely via SSH tunnel: ssh -L 8080:127.0.0.1:8080 user@your-server
+    # Then open: http://localhost:8080/v1/qrcodelink?device_name=CrimeTrack
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - signal_cli_data:/home/.local/share/signal-cli
+
+  crimetrack_backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: crimetrack_backend
+    restart: unless-stopped
+    depends_on:
+      - signal_api
+    env_file:
+      - .env
+    environment:
+      # Override to use the private Docker network name so users hit only your backend API
+      - SIGNAL_API_URL=http://signal_api:8080
+    ports:
+      - "8001:8001"
+
+volumes:
+  signal_cli_data:

@@ -131,14 +131,11 @@ export function AuthProvider({ children }) {
       addAuditLog("LOGIN_FAIL", `Failed login attempt for user: ${cleanUser}`, "FAILED", cleanUser);
       return { success: false, message: data.message || "Invalid credentials. Access Denied." };
     } catch (err) {
-      console.warn("Auth server unreachable. Using local offline bypass for development.");
-      const fallbackRole = cleanUser === "admin" ? "admin" : "analyst";
-      const token = generateSessionToken();
-      const u = { username: cleanUser, role: fallbackRole };
-      setUser(u);
-      localStorage.setItem("cybertrack_session_token", token);
-      addAuditLog("LOGIN", `${fallbackRole.charAt(0).toUpperCase() + fallbackRole.slice(1)} credentials validated via local offline bypass`, "SUCCESS", cleanUser);
-      return { success: true, user: u };
+      addAuditLog("LOGIN_FAIL", `Authentication server unreachable for user: ${cleanUser}`, "FAILED", cleanUser);
+      return {
+        success: false,
+        message: "Authentication server unreachable. Ensure the backend is running and .env credentials are configured."
+      };
     }
   };
 

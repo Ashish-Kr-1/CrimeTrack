@@ -4,10 +4,13 @@ import json
 import asyncio
 import subprocess
 import tempfile
+import ipaddress
+import socket
+from urllib.parse import quote, urlparse
 import requests
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from scapy.all import IP, TCP, UDP, ICMP, wrpcap
 
 # Try loading environment variables from .env
@@ -22,6 +25,28 @@ if os.path.exists(ENV_PATH):
                     k = key_val[0].strip()
                     v = key_val[1].strip().strip('"').strip("'")
                     os.environ[k] = v
+
+REQUIRED_ENV_KEYS = [
+    "ADMIN_PASSWORD",
+    "ANALYST_PASSWORD",
+    "OFFICER_PASSWORD",
+    "NUMVERIFY_API_KEY",
+    "WASSENGER_API_KEY",
+    "SIGNAL_API_URL",
+    "SIGNAL_NUMBER",
+    "MISP_URL",
+    "MISP_API_KEY",
+    "SPLUNK_HEC_HOST",
+    "SPLUNK_HEC_TOKEN",
+    "SLACK_WEBHOOK_URL",
+]
+
+missing_on_boot = [k for k in REQUIRED_ENV_KEYS if not os.getenv(k)]
+if missing_on_boot:
+    print(f"[FCSA Config] Missing live env vars ({len(missing_on_boot)}/{len(REQUIRED_ENV_KEYS)}): {', '.join(missing_on_boot)}")
+    print(f"[FCSA Config] Copy .env.example to .env and populate real credentials. No fallback/sandbox mode is active.")
+else:
+    print("[FCSA Config] All live environment variables are set.")
 
 # Ensure holehe dependency is programmatically installed on startup
 try:
@@ -48,10 +73,57 @@ app.add_middleware(
 NUMVERIFY_API_KEY = os.getenv("NUMVERIFY_API_KEY")
 WASSENGER_API_KEY = os.getenv("WASSENGER_API_KEY")
 SIGNAL_API_URL = os.getenv("SIGNAL_API_URL")
+SIGNAL_NUMBER = os.getenv("SIGNAL_NUMBER")
+
+_wassenger_session = requests.Session()
+if WASSENGER_API_KEY:
+    _wassenger_session.headers.update({"Token": WASSENGER_API_KEY})
+
+def wassenger_request(method: str, url: str, retries: int = 4, **kwargs):
+    """Execute a live Wassenger API request with keep-alive pooling and retry on transient ConnectTimeout."""
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return _wassenger_session.request(method, url, timeout=(4.0, 15.0), **kwargs)
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                import time
+                time.sleep(0.4)
+    raise last_exc
 
 @app.get("/")
 def read_root():
     return {"status": "online", "message": "FCSA Core API Server is active."}
+
+@app.get("/api/health/integrations")
+def integrations_health():
+    """Live configuration status for every integration (never returns secret values)."""
+    return {
+        "env_file_present": os.path.exists(ENV_PATH),
+        "mode": "live_only",
+        "integrations": {
+            "auth": {
+                "configured": all(os.getenv(k) for k in ("ADMIN_PASSWORD", "ANALYST_PASSWORD", "OFFICER_PASSWORD")),
+                "missing": [k for k in ("ADMIN_PASSWORD", "ANALYST_PASSWORD", "OFFICER_PASSWORD") if not os.getenv(k)],
+            },
+            "numverify": {"configured": bool(os.getenv("NUMVERIFY_API_KEY"))},
+            "wassenger": {"configured": bool(os.getenv("WASSENGER_API_KEY"))},
+            "signal": {
+                "configured": bool(os.getenv("SIGNAL_API_URL") and os.getenv("SIGNAL_NUMBER")),
+                "missing": [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)],
+            },
+            "misp": {
+                "configured": bool(os.getenv("MISP_URL") and os.getenv("MISP_API_KEY")),
+                "missing": [k for k in ("MISP_URL", "MISP_API_KEY") if not os.getenv(k)],
+            },
+            "splunk": {
+                "configured": bool(os.getenv("SPLUNK_HEC_HOST") and os.getenv("SPLUNK_HEC_TOKEN")),
+                "missing": [k for k in ("SPLUNK_HEC_HOST", "SPLUNK_HEC_TOKEN") if not os.getenv(k)],
+            },
+            "slack": {"configured": bool(os.getenv("SLACK_WEBHOOK_URL"))},
+        },
+    }
 
 # ─────────────────────────────────────────────────────────
 #  0. AUTH — credentials stored in .env, never in source
@@ -92,10 +164,46 @@ def get_country_code(phone: str):
         return "GB"
     return "IN"
 
+def is_valid_public_splunk_host(url: str) -> bool:
+    """Validate a user-supplied Splunk HEC host URL and block internal/metadata IPs (SSRF protection)."""
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        if parsed.username or parsed.password:
+            return False
+        if parsed.hostname.lower() in ("localhost", "localhost.localdomain"):
+            return False
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                return False
+        return True
+    except Exception:
+        return False
+
+def is_valid_slack_webhook(url: str) -> bool:
+    """Strictly allow only official Slack incoming webhook HTTPS URLs (prevents SSRF)."""
+    try:
+        parsed = urlparse(url.strip())
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "hooks.slack.com"
+            and parsed.path.startswith("/services/")
+            and not parsed.username
+            and not parsed.password
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
 # ─────────────────────────────────────────────────────────
 #  1. LIVE OSINT & HOLEHE SCAN STREAM (Server-Sent Events)
 # ─────────────────────────────────────────────────────────
-async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: bool = False):
+async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: bool = False, slack_webhook: str = "", client_splunk: bool = False):
     clean_target = target.replace("+", "").replace(" ", "").strip()
     
     yield "data: [+] Initializing FCSA OSINT footprint scanner...\n\n"
@@ -103,132 +211,143 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
     
     carrier = "Unknown Carrier"
     circle = "Unknown Location"
-    valid_carrier = True
+    valid_carrier = None
+    numverify_status = "unconfigured"
     
     # 1. Numverify Lookup
     if NUMVERIFY_API_KEY:
         yield "data: [+] Querying Numverify API database for active carrier footprint...\n\n"
         await asyncio.sleep(0.1)
         try:
-            url = f"http://apilayer.net/api/validate?access_key={NUMVERIFY_API_KEY}&number={clean_target}"
-            res = requests.get(url, timeout=5.0)
+            url = "http://apilayer.net/api/validate"
+            res = requests.get(url, params={"access_key": NUMVERIFY_API_KEY, "number": clean_target}, timeout=8.0)
             if res.status_code == 200:
                 data = res.json()
-                if data.get("valid"):
+                if data.get("success") is False:
+                    err_info = data.get("error", {}).get("info", "API returned an error.")
+                    numverify_status = "error"
+                    yield f"data: [-] Numverify API error: {err_info}\n\n"
+                elif data.get("valid"):
                     carrier = data.get("carrier") or "Unknown Carrier"
                     circle = data.get("location") or "Unknown Location"
                     valid_carrier = True
+                    numverify_status = "ok"
                     yield f"data: [+] Carrier Resolved: {carrier} | Location: {circle}\n\n"
                 else:
                     valid_carrier = False
+                    numverify_status = "ok"
                     yield "data: [-] Numverify: Number is reported as invalid.\n\n"
             elif res.status_code == 429:
-                yield "data: [!] Numverify Rate Limit (HTTP 429): Monthly free plan lookup limit exceeded. Skipping carrier penalty.\n\n"
+                numverify_status = "error"
+                yield "data: [-] Numverify Rate Limit (HTTP 429): Quota exceeded. Live lookup failed.\n\n"
             else:
-                yield f"data: [!] Numverify lookup failed (HTTP {res.status_code}). Skipping carrier penalty.\n\n"
+                numverify_status = "error"
+                yield f"data: [-] Numverify lookup failed (HTTP {res.status_code}).\n\n"
         except Exception as e:
-            yield f"data: [!] Numverify lookup network error: {str(e)}. Skipping carrier penalty.\n\n"
+            numverify_status = "error"
+            yield f"data: [-] Numverify lookup network error: {type(e).__name__}.\n\n"
     else:
-        yield "data: [!] No NUMVERIFY_API_KEY configured in .env. Skipping carrier lookup.\n\n"
+        yield "data: [-] NUMVERIFY_API_KEY is not configured in .env. Live carrier lookup unavailable.\n\n"
 
     # 2. Wassenger WhatsApp Lookup
     whatsapp_linked = False
-    whatsapp_detail = "No WhatsApp association verified"
+    whatsapp_status = "unconfigured"
+    whatsapp_detail = "Not checked (WASSENGER_API_KEY missing)"
     if WASSENGER_API_KEY:
         yield "data: [+] Querying Wassenger WhatsApp Registry for target number...\n\n"
         await asyncio.sleep(0.1)
         try:
             phone_e164 = f"+{clean_target}" if not clean_target.startswith("+") else clean_target
-            # Wassenger numbers/exists is a POST request with token as a query parameter
-            url = f"https://api.wassenger.com/v1/numbers/exists?token={WASSENGER_API_KEY}"
-            headers = {
-                "Content-Type": "application/json"
-            }
+            url = "https://api.wassenger.com/v1/numbers/exists"
+            headers = {"Content-Type": "application/json"}
             body = {"phone": phone_e164}
-            res = requests.post(url, json=body, headers=headers, timeout=10.0)
-            if res.status_code == 200:
-                data = res.json()
-                exists = False
-                if isinstance(data, list) and len(data) > 0:
-                    exists = data[0].get("exists") is True
-                elif isinstance(data, dict):
-                    exists = data.get("exists") is True
-                
-                if exists:
-                    whatsapp_linked = True
-                    is_biz = "Business" if data.get("isBusiness") else "Personal"
-                    whatsapp_detail = f"Active ({is_biz}) · WID: {data.get('wid', '')}"
-                    yield f"data: [+] Wassenger Resolved: WhatsApp active account found! ({whatsapp_detail})\n\n"
+            res = wassenger_request("POST", url, json=body, headers=headers)
+            if res.status_code in (200, 404):
+                data = None
+                try:
+                    data = res.json()
+                except Exception:
+                    data = None
+                entry = data[0] if isinstance(data, list) and len(data) > 0 else (data if isinstance(data, dict) else {})
+                if "exists" in entry:
+                    exists = entry.get("exists") is True
+                    whatsapp_status = "ok"
+                    if exists:
+                        whatsapp_linked = True
+                        is_biz = "Business" if entry.get("isBusiness") else "Personal"
+                        whatsapp_detail = f"Active ({is_biz}) · WID: {entry.get('wid', '')}"
+                        yield f"data: [+] Wassenger Resolved: WhatsApp active account found! ({whatsapp_detail})\n\n"
+                    else:
+                        whatsapp_detail = "No WhatsApp account registered"
+                        yield "data: [-] Wassenger: Number not registered on WhatsApp.\n\n"
                 else:
-                    yield "data: [-] Wassenger: Number not registered on WhatsApp.\n\n"
+                    whatsapp_status = "error"
+                    whatsapp_detail = f"Lookup failed (HTTP {res.status_code})"
+                    yield f"data: [-] Wassenger: API returned HTTP {res.status_code}.\n\n"
             else:
-                yield f"data: [-] Wassenger: API returned HTTP {res.status_code} ({res.text}).\n\n"
+                whatsapp_status = "error"
+                whatsapp_detail = f"Lookup failed (HTTP {res.status_code})"
+                yield f"data: [-] Wassenger: API returned HTTP {res.status_code}.\n\n"
         except Exception as e:
-            yield f"data: [-] Wassenger lookup network error: {str(e)}.\n\n"
+            whatsapp_status = "error"
+            whatsapp_detail = f"Network error: {type(e).__name__}"
+            yield f"data: [-] Wassenger lookup network error: {type(e).__name__}.\n\n"
     else:
-        yield "data: [!] No WASSENGER_API_KEY configured in .env. Skipping WhatsApp lookup.\n\n"
+        yield "data: [-] WASSENGER_API_KEY is not configured in .env. Live WhatsApp lookup unavailable.\n\n"
 
-    # 3. Signal Lookup
+    # 3. Signal Lookup (bbernhard/signal-cli-rest-api: GET /v1/search/{sender}?numbers={target})
     signal_linked = False
-    signal_detail = "No Signal association verified"
-    if SIGNAL_API_URL:
+    signal_status = "unconfigured"
+    signal_detail = "Not checked (SIGNAL_API_URL / SIGNAL_NUMBER missing)"
+    if SIGNAL_API_URL and SIGNAL_NUMBER:
         yield "data: [+] Querying Signal REST API gateway for registration status...\n\n"
         await asyncio.sleep(0.1)
         try:
             phone_e164 = f"+{clean_target}" if not clean_target.startswith("+") else clean_target
-            # Query signal-cli-rest-api via GET /v1/search?numbers={number} with 45.0s timeout
-            url = f"{SIGNAL_API_URL.rstrip('/')}/v1/search"
-            res = requests.get(url, params={"numbers": phone_e164}, headers={"Bypass-Tunnel-Reminder": "true"}, timeout=120.0)
+            sender_e164 = SIGNAL_NUMBER.strip()
+            if not sender_e164.startswith("+"):
+                sender_e164 = f"+{sender_e164}"
+            url = f"{SIGNAL_API_URL.rstrip('/')}/v1/search/{quote(sender_e164, safe='')}"
+            res = requests.get(
+                url,
+                params={"numbers": phone_e164},
+                headers={"Bypass-Tunnel-Reminder": "true"},
+                timeout=45.0,
+            )
             if res.status_code == 200:
                 data = res.json()
-                is_reg = False
-                if isinstance(data, list) and len(data) > 0:
-                    is_reg = data[0].get("registered") is True
-                elif isinstance(data, dict):
-                    is_reg = data.get("registered") is True
-                
+                entry = data[0] if isinstance(data, list) and len(data) > 0 else (data if isinstance(data, dict) else {})
+                is_reg = entry.get("registered") is True
+                signal_status = "ok"
                 if is_reg:
                     signal_linked = True
                     signal_detail = "Active (Verified Signal Client)"
-                    yield f"data: [+] Signal Resolved: Active Signal target found!\n\n"
+                    yield "data: [+] Signal Resolved: Active Signal target found!\n\n"
                 else:
+                    signal_detail = "Not registered on Signal"
                     yield "data: [-] Signal: Target is not registered on Signal network.\n\n"
             else:
-                # Fallback to GET /v1/search/{number} if query parameter numbers is not supported
-                fallback_url = f"{SIGNAL_API_URL.rstrip('/')}/v1/search/{phone_e164}"
-                fallback_res = requests.get(fallback_url, timeout=45.0)
-                if fallback_res.status_code == 200:
-                    data = fallback_res.json()
-                    is_reg = False
-                    if isinstance(data, list) and len(data) > 0:
-                        is_reg = data[0].get("registered") is True
-                    elif isinstance(data, dict):
-                        is_reg = data.get("registered") is True
-                    
-                    if is_reg:
-                        signal_linked = True
-                        signal_detail = "Active (Verified Signal Client)"
-                        yield f"data: [+] Signal Resolved: Active Signal target found!\n\n"
-                    else:
-                        yield "data: [-] Signal: Target is not registered on Signal network.\n\n"
-                else:
-                    yield f"data: [-] Signal REST API returned HTTP {res.status_code}.\n\n"
+                signal_status = "error"
+                signal_detail = f"Lookup failed (HTTP {res.status_code})"
+                yield f"data: [-] Signal REST API returned HTTP {res.status_code}.\n\n"
         except Exception as e:
-            yield f"data: [-] Signal lookup connection error: {str(e)}.\n\n"
+            signal_status = "error"
+            signal_detail = f"Connection error: {type(e).__name__}"
+            yield f"data: [-] Signal lookup connection error: {type(e).__name__}.\n\n"
     else:
-        yield "data: [!] No SIGNAL_API_URL configured in .env. Skipping Signal lookup.\n\n"
+        missing_sig = [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)]
+        signal_detail = f"Not checked ({', '.join(missing_sig)} missing)"
+        yield f"data: [-] {', '.join(missing_sig)} not configured in .env. Live Signal lookup unavailable.\n\n"
 
-
-
-
-    # 3. MISP Threat Intelligence Repository Cross-Reference
+    # 4. MISP Threat Intelligence Repository Cross-Reference
     misp_flagged = False
     misp_cases_count = 0
-    misp_url = os.getenv("MISP_URL", "https://localhost")
+    misp_status_code = "unconfigured"
+    misp_url = os.getenv("MISP_URL")
     misp_key = os.getenv("MISP_API_KEY")
     
-    if misp_key:
-        yield "data: [+] Cross-referencing target with local MISP Threat Intelligence repository...\n\n"
+    if misp_url and misp_key:
+        yield "data: [+] Cross-referencing target with MISP Threat Intelligence repository...\n\n"
         await asyncio.sleep(0.1)
         try:
             from pymisp import ExpandedPyMISP
@@ -236,7 +355,6 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
             misp.requests_session.headers.update({"Bypass-Tunnel-Reminder": "true"})
             phone_e164 = f"+{clean_target}" if not clean_target.startswith("+") else clean_target
             
-            # Search for attributes with this phone number value
             search_res = misp.search(controller='attributes', value=phone_e164, limit=1)
             
             attributes = []
@@ -245,6 +363,7 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
             elif isinstance(search_res, list):
                 attributes = search_res
             
+            misp_status_code = "ok"
             if len(attributes) > 0:
                 misp_flagged = True
                 misp_cases_count = len(attributes)
@@ -252,59 +371,47 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
             else:
                 yield "data: [+] MISP Lookup: No historical threat intelligence records found for this target.\n\n"
         except Exception as e:
-            # Gracefully log warning if MISP server is offline, so the lookup doesn't freeze or crash
-            yield f"data: [!] MISP Cross-Reference warning: Repository offline ({str(e)}). Skipping.\n\n"
+            misp_status_code = "error"
+            yield f"data: [-] MISP Cross-Reference failed: {str(e)}.\n\n"
             await asyncio.sleep(0.05)
     else:
-        yield "data: [!] No MISP_API_KEY configured in .env. Skipping threat intelligence lookup.\n\n"
+        yield "data: [-] MISP_URL / MISP_API_KEY not configured in .env. Live threat intelligence lookup unavailable.\n\n"
 
-    # Calculate fraud score based on active social profiles and carrier status
-    # Missing WhatsApp indicates a burner/unprovisioned SIM.
-    # Active Signal indicates the target has explicitly provisioned an encrypted channel.
+    # Calculate fraud score strictly from live checks that succeeded.
+    # Unconfigured or failed lookups never add false risk penalties.
     fraud_score = 0
-    if not valid_carrier:
+    if numverify_status == "ok" and valid_carrier is False:
         fraud_score += 40
-    if not whatsapp_linked:
+    if whatsapp_status == "ok" and not whatsapp_linked:
         fraud_score += 30
-    if signal_linked:
+    if signal_status == "ok" and signal_linked:
         fraud_score += 25
         
-    # Critical threat override if blacklisted in local MISP database
-    if misp_flagged:
+    # Critical threat override if blacklisted in live MISP database
+    if misp_status_code == "ok" and misp_flagged:
         fraud_score = 100
         yield "data: [!] Critical override: Threat Index set to 100% due to historical MISP IOC records.\n\n"
         await asyncio.sleep(0.05)
         
-    # 4. Splunk SIEM Telemetry Streaming
+    # 5. Splunk SIEM Telemetry Streaming (live only — uses .env unless client_splunk=True handles POST /api/splunk/stream)
     if auto_splunk:
-        yield "data: [AUTOMATION] [⏳] Streaming telemetry event to Splunk SIEM...\n\n"
-        await asyncio.sleep(0.05)
-        splunk_url = os.getenv("SPLUNK_HEC_HOST")
-        splunk_token = os.getenv("SPLUNK_HEC_TOKEN")
-        
-        # Check if running in demo/placeholder mode
-        if not splunk_token or "your_splunk_hec_token" in splunk_token:
-            # Print the formatted payload to local console for verification during presentation
-            print("\n=== [DEMO SPLUNK HEC EVENT STREAM] ===")
-            print(json.dumps({
-                "source": "FCSA-OSINT",
-                "sourcetype": "_json",
-                "phone": target,
-                "carrier": carrier,
-                "circle": circle,
-                "fraudScore": min(fraud_score, 100),
-                "misp_flagged": misp_flagged
-            }, indent=2))
-            print("======================================\n")
-            yield "data: [AUTOMATION] [✔] Streamed telemetry event to Splunk successfully (Local Sandbox Mode).\n\n"
+        if client_splunk:
+            yield "data: [AUTOMATION] [⏳] Splunk HEC configured in UI — dispatching via secure POST after scan...\n\n"
         else:
-            if splunk_url:
+            yield "data: [AUTOMATION] [⏳] Streaming telemetry event to Splunk SIEM...\n\n"
+            await asyncio.sleep(0.05)
+            splunk_url = os.getenv("SPLUNK_HEC_HOST")
+            splunk_token = os.getenv("SPLUNK_HEC_TOKEN")
+            
+            if not splunk_url or not splunk_token:
+                yield "data: [AUTOMATION] [𐄂] Splunk HEC failed: Enter your Splunk HEC Host and Token in the UI (or set them in .env).\n\n"
+            else:
                 try:
                     url = f"{splunk_url.rstrip('/')}/services/collector/event"
-                    headers = {"Bypass-Tunnel-Reminder": "true"}
-                    if splunk_token:
-                        headers["Authorization"] = f"Splunk {splunk_token}"
-                    
+                    headers = {
+                        "Bypass-Tunnel-Reminder": "true",
+                        "Authorization": f"Splunk {splunk_token}",
+                    }
                     event_payload = {
                         "event": {
                             "source": "FCSA-OSINT",
@@ -324,38 +431,31 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
                     else:
                         yield f"data: [AUTOMATION] [𐄂] Splunk HEC returned status code {res.status_code}.\n\n"
                 except Exception as e:
-                    yield f"data: [AUTOMATION] [𐄂] Splunk HEC connection failed: {str(e)}.\n\n"
-            else:
-                yield "data: [AUTOMATION] [!] SPLUNK_HEC_HOST URL not set in .env. Skipping.\n\n"
+                    yield f"data: [AUTOMATION] [𐄂] Splunk HEC connection failed: {type(e).__name__}.\n\n"
 
-    # 5. Slack Webhook Notification Outflow
+    # 6. Slack Webhook Notification Outflow (per-user URL or .env default; live only)
     if auto_slack:
         yield "data: [AUTOMATION] [⏳] Triggering Slack notification webhook...\n\n"
         await asyncio.sleep(0.05)
-        slack_url = os.getenv("SLACK_WEBHOOK_URL")
+        custom_slack = (slack_webhook or "").strip()
+        slack_url = custom_slack or os.getenv("SLACK_WEBHOOK_URL", "").strip()
         
-        # Check if running in demo/placeholder mode
-        if not slack_url or "YOUR/WEBHOOK/URL" in slack_url:
-            # Print the formatted alert to local console for verification during presentation
-            print("\n=== [DEMO SLACK WEBHOOK NOTIFICATION] ===")
-            print(f"To channel: Forensics-Alerts\nText:\n🚨 FCSA Threat Alert 🚨\n*Suspect Number*: {target}\n*Carrier*: {carrier}\n*Region*: {circle}\n*Threat Rating*: {min(fraud_score, 100)}%\n*WhatsApp*: {'Active' if whatsapp_linked else 'Inactive'}\n*Signal*: {'Active' if signal_linked else 'Inactive'}\n*MISP Match*: {'Yes' if misp_flagged else 'No'}")
-            print("==========================================\n")
-            yield "data: [AUTOMATION] [✔] Triggered Slack notification webhook successfully (Local Sandbox Mode).\n\n"
+        if not slack_url:
+            yield "data: [AUTOMATION] [𐄂] Slack Webhook failed: Enter your Slack Webhook URL in the UI (or set SLACK_WEBHOOK_URL in .env).\n\n"
+        elif not is_valid_slack_webhook(slack_url):
+            yield "data: [AUTOMATION] [𐄂] Slack Webhook failed: Invalid URL. Must start with https://hooks.slack.com/services/\n\n"
         else:
-            if slack_url:
-                try:
-                    slack_payload = {
-                        "text": f"🚨 *FCSA Threat Alert* 🚨\n*Suspect Number*: `{target}`\n*Carrier*: `{carrier}`\n*Region*: `{circle}`\n*Threat Rating*: `{min(fraud_score, 100)}%`\n*WhatsApp*: `{'Active' if whatsapp_linked else 'Inactive'}`\n*Signal*: `{'Active' if signal_linked else 'Inactive'}`\n*MISP Match*: `{'Yes' if misp_flagged else 'No'}`"
-                    }
-                    res = requests.post(slack_url, json=slack_payload, timeout=5.0)
-                    if res.status_code == 200 or res.text == "ok":
-                        yield "data: [AUTOMATION] [✔] Triggered Slack notification webhook successfully.\n\n"
-                    else:
-                        yield f"data: [AUTOMATION] [𐄂] Slack Webhook returned status code {res.status_code}.\n\n"
-                except Exception as e:
-                    yield f"data: [AUTOMATION] [𐄂] Slack Webhook connection failed: {str(e)}.\n\n"
-            else:
-                yield "data: [AUTOMATION] [!] SLACK_WEBHOOK_URL not set in .env. Skipping.\n\n"
+            try:
+                slack_payload = {
+                    "text": f"🚨 *FCSA Threat Alert* 🚨\n*Suspect Number*: `{target}`\n*Carrier*: `{carrier}`\n*Region*: `{circle}`\n*Threat Rating*: `{min(fraud_score, 100)}%`\n*WhatsApp*: `{'Active' if whatsapp_linked else whatsapp_status}`\n*Signal*: `{'Active' if signal_linked else signal_status}`\n*MISP Match*: `{'Yes' if misp_flagged else misp_status_code}`"
+                }
+                res = requests.post(slack_url, json=slack_payload, timeout=8.0)
+                if res.status_code == 200 or res.text == "ok":
+                    yield "data: [AUTOMATION] [✔] Triggered Slack notification webhook successfully.\n\n"
+                else:
+                    yield f"data: [AUTOMATION] [𐄂] Slack Webhook returned status code {res.status_code}.\n\n"
+            except Exception as e:
+                yield f"data: [AUTOMATION] [𐄂] Slack Webhook connection failed: {type(e).__name__}.\n\n"
 
     yield "data: [+] Telemetry analysis finalized. Target profile updated.\n\n"
     await asyncio.sleep(0.05)
@@ -365,10 +465,16 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
         "carrier": carrier,
         "circle": circle,
         "fraudScore": min(fraud_score, 100),
-        "networkType": "Mobile GSM Link" if valid_carrier else "Unknown Network",
+        "networkType": "Mobile GSM Link" if valid_carrier is True else ("Invalid Number" if valid_carrier is False else "Unverified"),
+        "checks": {
+            "numverify": numverify_status,
+            "whatsapp": whatsapp_status,
+            "signal": signal_status,
+            "misp": misp_status_code,
+        },
         "social": {
-            "whatsapp": {"linked": whatsapp_linked, "detail": whatsapp_detail},
-            "signal": {"linked": signal_linked, "detail": signal_detail}
+            "whatsapp": {"linked": whatsapp_linked, "status": whatsapp_status, "detail": whatsapp_detail},
+            "signal": {"linked": signal_linked, "status": signal_status, "detail": signal_detail}
         },
         "mispFlagged": misp_flagged,
         "mispCasesCount": misp_cases_count,
@@ -383,9 +489,32 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
 def scan_stream(
     target: str = Query(..., description="Phone number to scan"),
     auto_splunk: bool = Query(False),
-    auto_slack: bool = Query(False)
+    auto_slack: bool = Query(False),
+    slack_webhook: str = Query("", description="Optional per-user Slack Incoming Webhook URL"),
+    client_splunk: bool = Query(False, description="True when frontend sends Splunk event via POST /api/splunk/stream")
 ):
-    return StreamingResponse(run_osint_stream(target, auto_splunk, auto_slack), media_type="text/event-stream")
+    return StreamingResponse(run_osint_stream(target, auto_splunk, auto_slack, slack_webhook, client_splunk), media_type="text/event-stream")
+
+@app.post("/api/slack/test")
+async def test_slack_webhook(payload: dict):
+    """Send a live test message to a user-provided Slack Incoming Webhook URL (or .env default)."""
+    custom_url = (payload.get("webhook_url") or "").strip()
+    slack_url = custom_url or os.getenv("SLACK_WEBHOOK_URL", "").strip()
+    if not slack_url:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Enter a Slack Webhook URL first."})
+    if not is_valid_slack_webhook(slack_url):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid URL. Must start with https://hooks.slack.com/services/"})
+    try:
+        res = requests.post(
+            slack_url,
+            json={"text": "✅ *CrimeTrack Connected* — Live Slack alerts are active for this workspace."},
+            timeout=8.0,
+        )
+        if res.status_code == 200 or res.text == "ok":
+            return {"status": "success", "message": "Test alert delivered to Slack!"}
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"Slack returned HTTP {res.status_code}."})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"Slack connection failed: {type(e).__name__}"})
 
 # ─────────────────────────────────────────────────────────
 #  2. REAL IPDR PCAP EXPORTER (SCAPY PACKET BUILDER)
@@ -427,24 +556,61 @@ async def generate_pcap(payload: dict):
 # ─────────────────────────────────────────────────────────
 #  3. LIVE SPLUNK SIEM STREAM HEC PROXY
 # ─────────────────────────────────────────────────────────
+@app.post("/api/splunk/test")
+async def test_splunk_hec(payload: dict):
+    """Send a live test event to a user-provided Splunk HEC endpoint (or .env default)."""
+    custom_host = (payload.get("host") or "").strip()
+    token = (payload.get("token") or "").strip() or os.getenv("SPLUNK_HEC_TOKEN", "").strip()
+    splunk_host = custom_host or os.getenv("SPLUNK_HEC_HOST", "").strip()
+
+    if not splunk_host or not token:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Enter both Splunk HEC Host and Token."})
+    if custom_host and not is_valid_public_splunk_host(custom_host):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid Splunk host URL. Must be a public http(s) endpoint."})
+
+    try:
+        url = f"{splunk_host.rstrip('/')}/services/collector/event"
+        res = requests.post(
+            url,
+            json={"event": {"source": "FCSA-OSINT", "sourcetype": "_json", "message": "CrimeTrack Splunk HEC connection test"}},
+            headers={"Authorization": f"Splunk {token}"},
+            timeout=10.0,
+            verify=bool(not custom_host and os.getenv("SPLUNK_VERIFY_SSL", "false").lower() == "true") if not custom_host else True,
+        )
+        if res.status_code in (200, 201):
+            return {"status": "success", "message": "Test event delivered to Splunk HEC!"}
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"Splunk HEC returned HTTP {res.status_code}."})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"Splunk connection failed: {type(e).__name__}"})
+
 @app.post("/api/splunk/stream")
 async def stream_to_splunk(payload: dict):
-    token = payload.get("token")
+    custom_host = (payload.get("host") or "").strip()
+    token = (payload.get("token") or "").strip() or os.getenv("SPLUNK_HEC_TOKEN", "").strip()
     records = payload.get("records", [])
-    splunk_host = os.getenv("SPLUNK_HEC_HOST", "http://localhost:8088")
+    splunk_host = custom_host or os.getenv("SPLUNK_HEC_HOST", "").strip()
+
+    if not splunk_host or not token:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "success_count": 0,
+                "message": "Splunk HEC is not configured. Enter Host and Token in the UI or set SPLUNK_HEC_HOST and SPLUNK_HEC_TOKEN in .env.",
+            },
+        )
+    if custom_host and not is_valid_public_splunk_host(custom_host):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "success_count": 0,
+                "message": "Invalid Splunk host URL. Must be a public http(s) endpoint.",
+            },
+        )
+    verify_ssl = True if custom_host else (os.getenv("SPLUNK_VERIFY_SSL", "false").lower() == "true")
     
-    # Fast connectivity check to prevent freezing the event loop if Splunk is offline
-    try:
-        res = requests.head(splunk_host, timeout=0.5)
-    except Exception as e:
-        return {
-            "status": "error",
-            "success_count": 0,
-            "message": f"Splunk HEC service offline or unreachable on {splunk_host}.",
-            "errors": [str(e)]
-        }
-        
-    url = f"{splunk_host}/services/collector/event"
+    url = f"{splunk_host.rstrip('/')}/services/collector/event"
     headers = {"Authorization": f"Splunk {token}"}
     
     success_count = 0
@@ -464,7 +630,7 @@ async def stream_to_splunk(payload: dict):
             }
         }
         try:
-            res = requests.post(url, json=event_data, headers=headers, timeout=2.0, verify=False)
+            res = requests.post(url, json=event_data, headers=headers, timeout=5.0, verify=verify_ssl)
             if res.status_code == 200:
                 success_count += 1
             else:
@@ -487,35 +653,45 @@ async def stream_to_splunk(payload: dict):
 # ─────────────────────────────────────────────────────────
 @app.post("/api/misp/export")
 async def export_to_misp(payload: dict):
-    misp_url = os.getenv("MISP_URL", "http://localhost:5000")
-    misp_key = os.getenv("MISP_API_KEY")
+    custom_url = (payload.get("url") or "").strip()
+    custom_key = (payload.get("api_key") or "").strip()
+    misp_url = custom_url or os.getenv("MISP_URL", "").strip()
+    misp_key = custom_key or os.getenv("MISP_API_KEY", "").strip()
     stix_payload = payload.get("stix")
     
-    if not misp_key:
-        return {
-            "status": "error", 
-            "message": "MISP API Key is missing. Add MISP_API_KEY to your local .env config."
-        }
+    if not misp_url or not misp_key:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "message": "MISP is not configured. Enter MISP URL and API Key in the UI or set MISP_URL and MISP_API_KEY in .env."
+            },
+        )
+    if custom_url and not is_valid_public_splunk_host(custom_url):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": "Invalid MISP URL. Must be a public http(s) endpoint."
+            },
+        )
+    verify_ssl = True if custom_url else (os.getenv("MISP_VERIFY_SSL", "false").lower() == "true")
         
     try:
         from pymisp import ExpandedPyMISP, MISPEvent
-        misp = ExpandedPyMISP(misp_url, misp_key, ssl=False, debug=False, timeout=15.0)
+        misp = ExpandedPyMISP(misp_url, misp_key, ssl=verify_ssl, debug=False, timeout=15.0)
         misp.requests_session.headers.update({"Bypass-Tunnel-Reminder": "true"})
         
-        # Build event using the official MISPEvent object structure for multi-version support
         event = MISPEvent()
         event.info = f"FCSA Flagged Suspect: {payload.get('phone', 'Unknown target')}"
         event.threat_level_id = 3
         event.distribution = 0
         
-        # Add attributes directly to the event structure
         event.add_attribute('phone-number', payload.get('phone'), comment='SIM flagged as suspect bank alert aggregator')
         
-        # Add the STIX payload bundle as an attachment
         stix_str = json.dumps(stix_payload, indent=2)
         event.add_attribute('attachment', stix_str, comment='STIX 2.1 Threat Indicator Observable bundle', filename=f"stix_observable_{payload.get('phone')}.json")
         
-        # Publish the event
         misp_event = misp.add_event(event)
         
         event_id = getattr(misp_event, 'id', None)
@@ -529,23 +705,47 @@ async def export_to_misp(payload: dict):
             "message": f"Successfully published threat observable to MISP Server: Event ID {event_id}"
         }
     except Exception as e:
-        # Fallback to local sandbox simulation mode if Docker is offline
-        print("\n=== [DEMO MISP THREAT EVENT PUBLISH] ===")
-        print(f"Adding STIX Observable Event to MISP...")
-        print(f"Target: {payload.get('phone')}")
-        print("STIX 2.1 Observable Bundle successfully attached.")
-        print("==========================================\n")
-        return {
-            "status": "success", 
-            "message": "STIX Threat Observable successfully published to MISP (Local Sandbox Mode)."
-        }
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "message": f"Failed to publish observable to live MISP server: {type(e).__name__}"
+            },
+        )
+
+@app.post("/api/misp/test")
+def test_misp_connection(payload: dict):
+    """Verify connectivity and auth against a user-provided MISP URL + API key (or .env default)."""
+    custom_url = (payload.get("url") or "").strip()
+    custom_key = (payload.get("api_key") or "").strip()
+    misp_url = custom_url or os.getenv("MISP_URL", "").strip()
+    misp_key = custom_key or os.getenv("MISP_API_KEY", "").strip()
+
+    if not misp_url or not misp_key:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Enter both MISP URL and API Key."})
+    if custom_url and not is_valid_public_splunk_host(custom_url):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid MISP URL. Must be a public http(s) endpoint."})
+    verify_ssl = True if custom_url else (os.getenv("MISP_VERIFY_SSL", "false").lower() == "true")
+
+    try:
+        url = f"{misp_url.rstrip('/')}/servers/getPyMISPVersion.json"
+        headers = {"Authorization": misp_key, "Accept": "application/json", "Bypass-Tunnel-Reminder": "true"}
+        res = requests.get(url, headers=headers, verify=verify_ssl, timeout=8.0)
+        if res.status_code == 200:
+            data = res.json()
+            version = data.get("version", "2.4.x")
+            return {"status": "online", "version": version, "message": f"Connected to MISP v{version}!"}
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"MISP returned HTTP {res.status_code}."})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"MISP connection failed: {type(e).__name__}"})
 
 @app.get("/api/misp/status")
 def misp_status():
-    misp_url = os.getenv("MISP_URL", "https://localhost")
+    misp_url = os.getenv("MISP_URL")
     misp_key = os.getenv("MISP_API_KEY")
-    if not misp_key:
-        return {"status": "configured_error", "message": "MISP_API_KEY is not set in .env"}
+    if not misp_url or not misp_key:
+        missing = [k for k in ("MISP_URL", "MISP_API_KEY") if not os.getenv(k)]
+        return {"status": "configured_error", "message": f"Missing {', '.join(missing)} in .env", "url": misp_url or ""}
     try:
         # Perform a raw fast HTTP request instead of the heavy PyMISP client handshake
         url = f"{misp_url.rstrip('/')}/servers/getPyMISPVersion.json"
@@ -565,8 +765,8 @@ def check_wassenger_status():
     if not WASSENGER_API_KEY:
         return {"status": "missing", "message": "WASSENGER_API_KEY is missing from .env"}
     try:
-        url = f"https://api.wassenger.com/v1/devices?token={WASSENGER_API_KEY}"
-        res = requests.get(url, timeout=5.0)
+        url = "https://api.wassenger.com/v1/devices"
+        res = wassenger_request("GET", url)
         if res.status_code == 200:
             devices = res.json()
             if isinstance(devices, list) and len(devices) > 0:
@@ -586,7 +786,30 @@ def check_wassenger_status():
         else:
             return {"status": "error", "message": f"API returned status code {res.status_code}."}
     except Exception as e:
-        return {"status": "error", "message": f"Failed to reach Wassenger API: {str(e)}"}
+        return {"status": "error", "message": f"Failed to reach Wassenger API: {type(e).__name__}"}
+
+@app.get("/api/signal/status")
+def check_signal_status():
+    missing = [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)]
+    if missing:
+        return {"status": "missing", "message": f"Missing {', '.join(missing)} in .env"}
+    try:
+        about_url = f"{SIGNAL_API_URL.rstrip('/')}/v1/about"
+        res = requests.get(about_url, timeout=8.0)
+        if res.status_code != 200:
+            return {"status": "error", "message": f"Signal API returned HTTP {res.status_code}"}
+        accounts_res = requests.get(f"{SIGNAL_API_URL.rstrip('/')}/v1/accounts", timeout=8.0)
+        if accounts_res.status_code == 200:
+            accounts = accounts_res.json()
+            sender = SIGNAL_NUMBER.strip()
+            if not sender.startswith("+"):
+                sender = f"+{sender}"
+            if isinstance(accounts, list) and sender in accounts:
+                return {"status": "active", "message": "Signal gateway online and account linked."}
+            return {"status": "unlinked", "message": "Gateway online, but SIGNAL_NUMBER is not linked yet."}
+        return {"status": "online", "message": "Signal gateway reachable."}
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to reach Signal API: {type(e).__name__}"}
 
 if __name__ == "__main__":
     import uvicorn
