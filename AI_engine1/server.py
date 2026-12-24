@@ -32,8 +32,6 @@ REQUIRED_ENV_KEYS = [
     "OFFICER_PASSWORD",
     "NUMVERIFY_API_KEY",
     "WASSENGER_API_KEY",
-    "SIGNAL_API_URL",
-    "SIGNAL_NUMBER",
     "MISP_URL",
     "MISP_API_KEY",
     "SPLUNK_HEC_HOST",
@@ -72,8 +70,6 @@ app.add_middleware(
 
 NUMVERIFY_API_KEY = os.getenv("NUMVERIFY_API_KEY")
 WASSENGER_API_KEY = os.getenv("WASSENGER_API_KEY")
-SIGNAL_API_URL = os.getenv("SIGNAL_API_URL")
-SIGNAL_NUMBER = os.getenv("SIGNAL_NUMBER")
 
 _wassenger_session = requests.Session()
 if WASSENGER_API_KEY:
@@ -109,10 +105,6 @@ def integrations_health():
             },
             "numverify": {"configured": bool(os.getenv("NUMVERIFY_API_KEY"))},
             "wassenger": {"configured": bool(os.getenv("WASSENGER_API_KEY"))},
-            "signal": {
-                "configured": bool(os.getenv("SIGNAL_API_URL") and os.getenv("SIGNAL_NUMBER")),
-                "missing": [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)],
-            },
             "misp": {
                 "configured": bool(os.getenv("MISP_URL") and os.getenv("MISP_API_KEY")),
                 "missing": [k for k in ("MISP_URL", "MISP_API_KEY") if not os.getenv(k)],
@@ -295,51 +287,7 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
     else:
         yield "data: [-] WASSENGER_API_KEY is not configured in .env. Live WhatsApp lookup unavailable.\n\n"
 
-    # 3. Signal Lookup (bbernhard/signal-cli-rest-api: GET /v1/search/{sender}?numbers={target})
-    signal_linked = False
-    signal_status = "unconfigured"
-    signal_detail = "Not checked (SIGNAL_API_URL / SIGNAL_NUMBER missing)"
-    if SIGNAL_API_URL and SIGNAL_NUMBER:
-        yield "data: [+] Querying Signal REST API gateway for registration status...\n\n"
-        await asyncio.sleep(0.1)
-        try:
-            phone_e164 = f"+{clean_target}" if not clean_target.startswith("+") else clean_target
-            sender_e164 = SIGNAL_NUMBER.strip()
-            if not sender_e164.startswith("+"):
-                sender_e164 = f"+{sender_e164}"
-            url = f"{SIGNAL_API_URL.rstrip('/')}/v1/search/{quote(sender_e164, safe='')}"
-            res = requests.get(
-                url,
-                params={"numbers": phone_e164},
-                headers={"Bypass-Tunnel-Reminder": "true"},
-                timeout=45.0,
-            )
-            if res.status_code == 200:
-                data = res.json()
-                entry = data[0] if isinstance(data, list) and len(data) > 0 else (data if isinstance(data, dict) else {})
-                is_reg = entry.get("registered") is True
-                signal_status = "ok"
-                if is_reg:
-                    signal_linked = True
-                    signal_detail = "Active (Verified Signal Client)"
-                    yield "data: [+] Signal Resolved: Active Signal target found!\n\n"
-                else:
-                    signal_detail = "Not registered on Signal"
-                    yield "data: [-] Signal: Target is not registered on Signal network.\n\n"
-            else:
-                signal_status = "error"
-                signal_detail = f"Lookup failed (HTTP {res.status_code})"
-                yield f"data: [-] Signal REST API returned HTTP {res.status_code}.\n\n"
-        except Exception as e:
-            signal_status = "error"
-            signal_detail = f"Connection error: {type(e).__name__}"
-            yield f"data: [-] Signal lookup connection error: {type(e).__name__}.\n\n"
-    else:
-        missing_sig = [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)]
-        signal_detail = f"Not checked ({', '.join(missing_sig)} missing)"
-        yield f"data: [-] {', '.join(missing_sig)} not configured in .env. Live Signal lookup unavailable.\n\n"
-
-    # 4. MISP Threat Intelligence Repository Cross-Reference
+    # 3. MISP Threat Intelligence Repository Cross-Reference
     misp_flagged = False
     misp_cases_count = 0
     misp_status_code = "unconfigured"
@@ -384,8 +332,6 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
         fraud_score += 40
     if whatsapp_status == "ok" and not whatsapp_linked:
         fraud_score += 30
-    if signal_status == "ok" and signal_linked:
-        fraud_score += 25
         
     # Critical threat override if blacklisted in live MISP database
     if misp_status_code == "ok" and misp_flagged:
@@ -421,7 +367,6 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
                             "circle": circle,
                             "fraudScore": min(fraud_score, 100),
                             "whatsapp_linked": whatsapp_linked,
-                            "signal_linked": signal_linked,
                             "misp_flagged": misp_flagged
                         }
                     }
@@ -447,7 +392,7 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
         else:
             try:
                 slack_payload = {
-                    "text": f"🚨 *FCSA Threat Alert* 🚨\n*Suspect Number*: `{target}`\n*Carrier*: `{carrier}`\n*Region*: `{circle}`\n*Threat Rating*: `{min(fraud_score, 100)}%`\n*WhatsApp*: `{'Active' if whatsapp_linked else whatsapp_status}`\n*Signal*: `{'Active' if signal_linked else signal_status}`\n*MISP Match*: `{'Yes' if misp_flagged else misp_status_code}`"
+                    "text": f"🚨 *FCSA Threat Alert* 🚨\n*Suspect Number*: `{target}`\n*Carrier*: `{carrier}`\n*Region*: `{circle}`\n*Threat Rating*: `{min(fraud_score, 100)}%`\n*WhatsApp*: `{'Active' if whatsapp_linked else whatsapp_status}`\n*MISP Match*: `{'Yes' if misp_flagged else misp_status_code}`"
                 }
                 res = requests.post(slack_url, json=slack_payload, timeout=8.0)
                 if res.status_code == 200 or res.text == "ok":
@@ -469,12 +414,10 @@ async def run_osint_stream(target: str, auto_splunk: bool = False, auto_slack: b
         "checks": {
             "numverify": numverify_status,
             "whatsapp": whatsapp_status,
-            "signal": signal_status,
             "misp": misp_status_code,
         },
         "social": {
             "whatsapp": {"linked": whatsapp_linked, "status": whatsapp_status, "detail": whatsapp_detail},
-            "signal": {"linked": signal_linked, "status": signal_status, "detail": signal_detail}
         },
         "mispFlagged": misp_flagged,
         "mispCasesCount": misp_cases_count,
@@ -787,29 +730,6 @@ def check_wassenger_status():
             return {"status": "error", "message": f"API returned status code {res.status_code}."}
     except Exception as e:
         return {"status": "error", "message": f"Failed to reach Wassenger API: {type(e).__name__}"}
-
-@app.get("/api/signal/status")
-def check_signal_status():
-    missing = [k for k in ("SIGNAL_API_URL", "SIGNAL_NUMBER") if not os.getenv(k)]
-    if missing:
-        return {"status": "missing", "message": f"Missing {', '.join(missing)} in .env"}
-    try:
-        about_url = f"{SIGNAL_API_URL.rstrip('/')}/v1/about"
-        res = requests.get(about_url, timeout=8.0)
-        if res.status_code != 200:
-            return {"status": "error", "message": f"Signal API returned HTTP {res.status_code}"}
-        accounts_res = requests.get(f"{SIGNAL_API_URL.rstrip('/')}/v1/accounts", timeout=8.0)
-        if accounts_res.status_code == 200:
-            accounts = accounts_res.json()
-            sender = SIGNAL_NUMBER.strip()
-            if not sender.startswith("+"):
-                sender = f"+{sender}"
-            if isinstance(accounts, list) and sender in accounts:
-                return {"status": "active", "message": "Signal gateway online and account linked."}
-            return {"status": "unlinked", "message": "Gateway online, but SIGNAL_NUMBER is not linked yet."}
-        return {"status": "online", "message": "Signal gateway reachable."}
-    except Exception as e:
-        return {"status": "error", "message": f"Failed to reach Signal API: {type(e).__name__}"}
 
 if __name__ == "__main__":
     import uvicorn

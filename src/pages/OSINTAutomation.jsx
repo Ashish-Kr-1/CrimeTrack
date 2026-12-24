@@ -152,7 +152,7 @@ export default function OSINTAutomation() {
             port: 0,
             svc: resultData.carrier,
             threat: resultData.fraudScore >= 70 ? "CRITICAL" : resultData.fraudScore >= 40 ? "SUSPICIOUS" : "NOMINAL",
-            desc: `Region: ${resultData.circle}, Score: ${resultData.fraudScore}%, WhatsApp: ${resultData.social?.whatsapp?.linked}, Signal: ${resultData.social?.signal?.linked}, MISP: ${resultData.mispFlagged}`
+            desc: `Region: ${resultData.circle}, Score: ${resultData.fraudScore}%, WhatsApp: ${resultData.social?.whatsapp?.linked}, MISP: ${resultData.mispFlagged}`
           }]
         })
       });
@@ -440,7 +440,7 @@ export default function OSINTAutomation() {
             </h1>
           </div>
           <p style={{ fontSize: 13, color: "rgba(255,255,255,0.55)", margin: 0 }}>
-            Orchestrate real-time carrier lookup directories, WhatsApp status checks, Signal registration, and automated MISP IOC sharing.
+            Orchestrate real-time carrier lookup directories, WhatsApp status checks, and automated MISP/Splunk/Slack workflows.
           </p>
         </div>
 
@@ -1060,8 +1060,7 @@ export default function OSINTAutomation() {
                     carrier: scanState.data.carrier,
                     circle: scanState.data.circle,
                     fraudScore: scanState.data.fraudScore,
-                    whatsapp_linked: scanState.data.social.whatsapp.linked,
-                    signal_linked: scanState.data.social.signal.linked,
+                    whatsapp_linked: scanState.data.social?.whatsapp?.linked,
                     misp_flagged: scanState.data.mispFlagged
                   }
                 }, null, 2)}

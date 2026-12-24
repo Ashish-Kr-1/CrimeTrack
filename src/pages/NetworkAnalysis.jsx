@@ -200,7 +200,7 @@ function OsintSection({ phone, scanState, onTriggerScan, onExportMisp }) {
       {state.stage === "idle" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <p style={{ fontSize: 11, lineHeight: 1.6, color: textMuted, margin: 0 }}>
-            Query PhoneInfoga carrier databases and check linked social media footprint (WhatsApp, Telegram, Signal, Instagram) to verify identity.
+            Query live carrier databases and check linked WhatsApp registration to verify identity.
           </p>
           <button
             onClick={() => onTriggerScan(phone)}
