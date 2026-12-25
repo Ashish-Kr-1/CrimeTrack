@@ -1,9 +1,20 @@
-version: '3.8'
-
 services:
   crimetrack:
     build: .
     container_name: crimetrack_app
+    depends_on:
+      - crimetrack_backend
     ports:
       - "8082:80"
-    restart: always
+    restart: unless-stopped
+
+  crimetrack_backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: crimetrack_backend
+    env_file:
+      - .env
+    expose:
+      - "8001"
+    restart: unless-stopped

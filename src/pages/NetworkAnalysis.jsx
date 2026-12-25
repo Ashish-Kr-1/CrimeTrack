@@ -101,36 +101,6 @@ function generateUUID() {
   });
 }
 
-function getMockOSINTData(phone) {
-  if (!phone) return null;
-  const digitsOnly = phone.replace(/\D/g, "");
-  const sumDigits = digitsOnly.split("").reduce((acc, d) => acc + (parseInt(d) || 0), 0);
-  const carrier = sumDigits % 3 === 0 ? "Reliance Jio Infocomm Ltd" : sumDigits % 3 === 1 ? "Bharti Airtel Ltd" : "Vodafone Idea Ltd";
-  const circle = sumDigits % 2 === 0 ? "Bihar & Jharkhand" : "West Bengal & Kolkata";
-  const fraudScore = 35 + (sumDigits % 56);
-  const isVoip = sumDigits % 4 === 0;
-  const networkType = isVoip ? "VoIP / Virtual SIM Gateway" : "Mobile GSM Link";
-  const whatsappActive = true;
-  const telegramActive = sumDigits % 2 === 0;
-  const signalActive = sumDigits % 3 !== 0;
-  const instagramActive = sumDigits % 2 !== 0;
-
-  return {
-    phone,
-    carrier,
-    circle,
-    fraudScore,
-    networkType,
-    isMock: true,
-    social: {
-      whatsapp: { linked: whatsappActive, detail: "Active (Profile photo updated recently)" },
-      telegram: { linked: telegramActive, detail: telegramActive ? "Active (Last seen 2h ago · @suspect_node)" : "No association found" },
-      signal: { linked: signalActive, detail: signalActive ? "Active (Sealed Sender enabled)" : "No association found" },
-      instagram: { linked: instagramActive, detail: instagramActive ? "Linked profile (Alias: mule_coordinator)" : "No association found" }
-    }
-  };
-}
-
 function getSTIXPayload(phone, osint) {
   const score = osint?.fraudScore || 75;
   const carrier = osint?.carrier || "Telecom Operator";
@@ -215,9 +185,14 @@ function OsintSection({ phone, scanState, onTriggerScan, onExportMisp }) {
         <h4 style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.12em", color: textTitle, display: "flex", alignItems: "center", gap: 5, margin: 0 }}>
           <ShieldAlert size={12} /> OSINT & Holehe Footprint
         </h4>
-        {state.stage === "completed" && (
+        {state.stage === "completed" && state.data && (
           <span style={{ fontSize: 9, fontWeight: 800, background: "rgba(0,184,148,0.12)", color: "#00b894", padding: "2px 8px", borderRadius: 99, border: "1px solid rgba(0,184,148,0.25)", textTransform: "uppercase" }}>
-            Scanned
+            Live Scan
+          </span>
+        )}
+        {state.stage === "error" && (
+          <span style={{ fontSize: 9, fontWeight: 800, background: "rgba(214,48,49,0.12)", color: "#ff4757", padding: "2px 8px", borderRadius: 99, border: "1px solid rgba(214,48,49,0.25)", textTransform: "uppercase" }}>
+            Failed
           </span>
         )}
       </div>
@@ -225,7 +200,7 @@ function OsintSection({ phone, scanState, onTriggerScan, onExportMisp }) {
       {state.stage === "idle" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <p style={{ fontSize: 11, lineHeight: 1.6, color: textMuted, margin: 0 }}>
-            Query PhoneInfoga carrier databases and check linked social media footprint (WhatsApp, Telegram, Signal, Instagram) to verify identity.
+            Query live carrier databases and check linked WhatsApp registration to verify identity.
           </p>
           <button
             onClick={() => onTriggerScan(phone)}
@@ -267,14 +242,40 @@ function OsintSection({ phone, scanState, onTriggerScan, onExportMisp }) {
         </div>
       )}
 
-      {state.stage === "completed" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {state.data?.isMock && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", borderRadius: 7, background: "rgba(253,203,110,0.12)", border: "1px solid rgba(253,203,110,0.4)" }}>
-              <AlertTriangle size={12} color="#fdcb6e" />
-              <span style={{ fontSize: 10, fontWeight: 700, color: "#fdcb6e" }}>SIMULATED DATA — Backend offline. Results are not real OSINT. Do not use in investigations.</span>
+      {state.stage === "error" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(214,48,49,0.1)", border: "1px solid rgba(214,48,49,0.3)" }}>
+            <AlertTriangle size={12} color="#ff4757" />
+            <span style={{ fontSize: 10, fontWeight: 700, color: "#ff8585" }}>Live OSINT lookup failed. Verify backend and API keys in .env.</span>
+          </div>
+          {state.logs?.length > 0 && (
+            <div style={{
+              background: terminalBg, borderRadius: 8, padding: "10px 12px",
+              fontFamily: "var(--font-mono)", fontSize: 10, color: "#ff8585",
+              maxHeight: 120, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4,
+              border: "1px solid rgba(255,255,255,0.05)"
+            }}>
+              {state.logs.map((log, idx) => (
+                <div key={idx} style={{ lineBreak: "anywhere" }}>{log}</div>
+              ))}
             </div>
           )}
+          <button
+            onClick={() => onTriggerScan(phone)}
+            style={{
+              display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+              padding: "8px 14px", borderRadius: 8, border: "1px solid rgba(0,229,255,0.3)",
+              background: "rgba(0,229,255,0.06)", color: "#00e5ff",
+              fontSize: 11, fontWeight: 700, cursor: "pointer"
+            }}
+          >
+            <RefreshCw size={12} /> Retry Live Scan
+          </button>
+        </div>
+      )}
+
+      {state.stage === "completed" && state.data && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div style={{ background: "rgba(0,0,0,0.2)", border: `1px solid ${border}`, padding: "8px 10px", borderRadius: 8 }}>
               <span style={{ fontSize: 8, color: textSubtle, fontWeight: 700, textTransform: "uppercase", display: "block" }}>Carrier (PhoneInfoga)</span>
@@ -666,14 +667,14 @@ function NetworkAnalysis() {
   const [mispModalTarget, setMispModalTarget] = useState(null);
 
   const triggerOsintScan = useCallback((phone) => {
-    if (osintScans[phone]) return;
+    if (osintScans[phone]?.stage === "scanning") return;
 
     setOsintScans(prev => ({
       ...prev,
       [phone]: {
         stage: "scanning",
         logs: [
-          `[${new Date().toLocaleTimeString()}] [+] Initializing PhoneInfoga carrier footprint scanner...`
+          `[${new Date().toLocaleTimeString()}] [+] Initializing live OSINT footprint scanner...`
         ]
       }
     }));
@@ -695,6 +696,14 @@ function NetworkAnalysis() {
           }));
         } catch (e) {
           console.error("Error parsing OSINT result:", e);
+          setOsintScans(prev => ({
+            ...prev,
+            [phone]: {
+              stage: "error",
+              data: null,
+              logs: [`[${new Date().toLocaleTimeString()}] [-] Failed to parse live OSINT response: ${e.message}`]
+            }
+          }));
         }
         eventSource.close();
       } else {
@@ -712,19 +721,17 @@ function NetworkAnalysis() {
       }
     };
 
-    eventSource.onerror = (err) => {
-      console.warn("FastAPI Server OSINT Stream offline.");
+    eventSource.onerror = () => {
       setOsintScans(prev => {
         const current = prev[phone];
         return {
           ...prev,
           [phone]: {
-            stage: "completed",
+            stage: "error",
             data: null,
             logs: [
               ...(current ? current.logs : []),
-              `[${new Date().toLocaleTimeString()}] [!] FastAPI backend connection error. Active scanning failed.`,
-              `[${new Date().toLocaleTimeString()}] [!] Simulated data is disabled. Lookup failed.`
+              `[${new Date().toLocaleTimeString()}] [-] Live OSINT stream failed: backend unreachable (${API_BASE}).`
             ]
           }
         };
